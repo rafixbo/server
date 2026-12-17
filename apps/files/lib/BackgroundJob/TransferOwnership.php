@@ -74,6 +74,13 @@ final class TransferOwnership extends QueuedJob {
 			return;
 		}
 
+		// The user may have been disabled after the transfer was accepted
+		if (!$sourceUserObject->isEnabled()) {
+			$this->logger->alert('Could not transfer ownership: Source user ' . $sourceUser . ' is disabled');
+			$this->failedNotication($transfer);
+			return;
+		}
+
 		if (!$destinationUserObject instanceof IUser) {
 			$this->logger->alert("Unknown destination user $destinationUser");
 			$this->failedNotication($transfer);

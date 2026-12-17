@@ -146,9 +146,10 @@ final class TransferOwnershipController extends OCSController {
 			return new DataResponse([], Http::STATUS_FORBIDDEN);
 		}
 
-		// The restrictions or group memberships may have changed since the transfer was requested
+		// The restrictions or group memberships may have changed since the transfer was requested,
+		// and the files of a disabled user are withdrawn like their shares
 		$sourceUser = $this->userManager->get($transferOwnership->sourceUser);
-		if (!$sourceUser instanceof IUser || $this->isTransferRestricted($sourceUser, $user)) {
+		if (!$sourceUser instanceof IUser || !$sourceUser->isEnabled() || $this->isTransferRestricted($sourceUser, $user)) {
 			return new DataResponse([], Http::STATUS_FORBIDDEN);
 		}
 
