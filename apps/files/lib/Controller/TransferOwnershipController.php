@@ -24,6 +24,9 @@ use OCP\BackgroundJob\IJobList;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Files\IHomeStorage;
 use OCP\Files\IRootFolder;
+use OCP\Interaction\Actions\ShareAction;
+use OCP\Interaction\Receivers\UserReceiver;
+use OCP\Interaction\RestrictInteractionEvent;
 use OCP\IRequest;
 use OCP\IUser;
 use OCP\IUserManager;
@@ -77,6 +80,10 @@ final class TransferOwnershipController extends OCSController {
 
 		$owner = $node->getOwner();
 		if ($owner === null || $owner->getUID() !== $user->getUID() || !$node->getStorage()->instanceOfStorage(IHomeStorage::class)) {
+			return new DataResponse([], Http::STATUS_FORBIDDEN);
+		}
+
+		if ($this->isTransferRestricted($user, $recipientUser)) {
 			return new DataResponse([], Http::STATUS_FORBIDDEN);
 		}
 
@@ -136,6 +143,12 @@ final class TransferOwnershipController extends OCSController {
 		}
 
 		if ($transferOwnership->targetUser !== $user->getUID()) {
+			return new DataResponse([], Http::STATUS_FORBIDDEN);
+		}
+
+		// The restrictions or group memberships may have changed since the transfer was requested
+		$sourceUser = $this->userManager->get($transferOwnership->sourceUser);
+		if (!$sourceUser instanceof IUser || $this->isTransferRestricted($sourceUser, $user)) {
 			return new DataResponse([], Http::STATUS_FORBIDDEN);
 		}
 
@@ -206,5 +219,14 @@ final class TransferOwnershipController extends OCSController {
 		// A "request denied" notification will be created by Notifier::dismissNotification
 
 		return new DataResponse([], Http::STATUS_OK);
+	}
+
+	/**
+	 * The recipient gets the files of the source user, so the sharing restrictions apply.
+	 * No node is passed, as unlike for sharing the home folder is a valid source.
+	 */
+	private function isTransferRestricted(IUser $sourceUser, IUser $recipientUser): bool {
+		$event = new RestrictInteractionEvent($sourceUser->getUID(), $sourceUser, [], new ShareAction(), [new UserReceiver($recipientUser->getUID(), $recipientUser)]);
+		return $event->isInteractionRestricted() !== false;
 	}
 }

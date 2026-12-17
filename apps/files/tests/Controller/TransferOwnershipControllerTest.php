@@ -9,18 +9,24 @@ declare(strict_types=1);
 
 namespace OCA\Files\Tests\Controller;
 
+use OCA\Files\BackgroundJob\TransferOwnership as TransferOwnershipJob;
 use OCA\Files\Controller\TransferOwnershipController;
 use OCA\Files\Db\TransferOwnership;
 use OCA\Files\Db\TransferOwnershipMapper;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\BackgroundJob\IJobList;
+use OCP\EventDispatcher\Event;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Files\Folder;
 use OCP\Files\IHomeStorage;
 use OCP\Files\IRootFolder;
 use OCP\Files\IUserFolder;
 use OCP\Files\Storage\IStorage;
+use OCP\Interaction\Actions\ShareAction;
+use OCP\Interaction\InteractionRestrictedException;
+use OCP\Interaction\Receivers\UserReceiver;
+use OCP\Interaction\RestrictInteractionEvent;
 use OCP\IRequest;
 use OCP\IUser;
 use OCP\IUserManager;
@@ -37,9 +43,15 @@ final class TransferOwnershipControllerTest extends TestCase {
 	private const TARGET_USER = 'transfer-target-audit';
 
 	private NotificationManager&MockObject $notificationManager;
+	private IJobList&MockObject $jobList;
 	private IUserManager&MockObject $userManager;
 	private IRootFolder&MockObject $rootFolder;
 	private IEventDispatcher&MockObject $eventDispatcher;
+	/** Receives the RestrictInteractionEvent, which is dispatched through the server container */
+	private IEventDispatcher&MockObject $interactionDispatcher;
+	/** @var list<RestrictInteractionEvent> */
+	private array $interactionEvents = [];
+	private bool $isInteractionRestricted = false;
 	private TransferOwnershipMapper $mapper;
 	private TransferOwnershipController $controller;
 
@@ -50,9 +62,23 @@ final class TransferOwnershipControllerTest extends TestCase {
 		$this->notificationManager = $this->createMock(NotificationManager::class);
 		$this->notificationManager->method('createNotification')
 			->willReturnCallback(fn () => $this->createMock(INotification::class));
+		$this->jobList = $this->createMock(IJobList::class);
 		$this->userManager = $this->createMock(IUserManager::class);
 		$this->rootFolder = $this->createMock(IRootFolder::class);
 		$this->eventDispatcher = $this->createMock(IEventDispatcher::class);
+		$this->interactionDispatcher = $this->createMock(IEventDispatcher::class);
+		$this->interactionDispatcher->method('dispatchTyped')
+			->willReturnCallback(function (Event $event): void {
+				if (!$event instanceof RestrictInteractionEvent) {
+					return;
+				}
+
+				$this->interactionEvents[] = $event;
+				if ($this->isInteractionRestricted) {
+					throw new InteractionRestrictedException('Restricted.', 'Restricted.');
+				}
+			});
+		$this->overwriteService(IEventDispatcher::class, $this->interactionDispatcher);
 		$this->mapper = Server::get(TransferOwnershipMapper::class);
 		$this->resetDB();
 
@@ -61,7 +87,7 @@ final class TransferOwnershipControllerTest extends TestCase {
 			$this->createMock(IRequest::class),
 			$this->notificationManager,
 			$this->createMock(ITimeFactory::class),
-			$this->createMock(IJobList::class),
+			$this->jobList,
 			$this->mapper,
 			$this->userManager,
 			$this->rootFolder,
@@ -72,6 +98,7 @@ final class TransferOwnershipControllerTest extends TestCase {
 	#[\Override]
 	protected function tearDown(): void {
 		$this->resetDB();
+		$this->restoreService(IEventDispatcher::class);
 		parent::tearDown();
 	}
 
@@ -103,9 +130,14 @@ final class TransferOwnershipControllerTest extends TestCase {
 				&& $event->getParameters() === $parameters()));
 	}
 
-	public function testTransferLogsRequest(): void {
-		$source = $this->createUser(self::SOURCE_USER);
-		$this->userManager->method('get')->with(self::TARGET_USER)->willReturn($this->createUser(self::TARGET_USER));
+	/**
+	 * Let the source user own the folder "/folder" in their home storage, and let both users exist
+	 */
+	private function setUpUsersAndFolder(IUser $source): void {
+		$this->userManager->method('get')->willReturnMap([
+			[self::SOURCE_USER, $source],
+			[self::TARGET_USER, $this->createUser(self::TARGET_USER)],
+		]);
 
 		$storage = $this->createMock(IStorage::class);
 		$storage->method('instanceOfStorage')->with(IHomeStorage::class)->willReturn(true);
@@ -117,6 +149,22 @@ final class TransferOwnershipControllerTest extends TestCase {
 		$userFolder = $this->createMock(IUserFolder::class);
 		$userFolder->method('get')->with('/folder')->willReturn($node);
 		$this->rootFolder->method('getUserFolder')->with(self::SOURCE_USER)->willReturn($userFolder);
+	}
+
+	private function assertSharingRestrictionsChecked(): void {
+		$this->assertCount(1, $this->interactionEvents);
+		$event = $this->interactionEvents[0];
+		$this->assertSame(self::SOURCE_USER, $event->userId);
+		$this->assertSame([], $event->resources);
+		$this->assertInstanceOf(ShareAction::class, $event->action);
+		$this->assertCount(1, $event->receivers);
+		$this->assertInstanceOf(UserReceiver::class, $event->receivers[0]);
+		$this->assertSame(self::TARGET_USER, $event->receivers[0]->getID());
+	}
+
+	public function testTransferLogsRequest(): void {
+		$source = $this->createUser(self::SOURCE_USER);
+		$this->setUpUsersAndFolder($source);
 
 		$this->eventDispatcher->expects($this->once())
 			->method('dispatchTyped')
@@ -135,6 +183,21 @@ final class TransferOwnershipControllerTest extends TestCase {
 
 		$response = $this->controller->transfer($source, self::TARGET_USER, '/folder');
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+		$this->assertSharingRestrictionsChecked();
+	}
+
+	public function testTransferRestrictedBySharingSettings(): void {
+		$source = $this->createUser(self::SOURCE_USER);
+		$this->setUpUsersAndFolder($source);
+		$this->isInteractionRestricted = true;
+
+		$this->notificationManager->expects($this->never())->method('notify');
+		$this->eventDispatcher->expects($this->never())->method('dispatchTyped');
+
+		$response = $this->controller->transfer($source, self::TARGET_USER, '/folder');
+		$this->assertSame(Http::STATUS_FORBIDDEN, $response->getStatus());
+		$this->assertSharingRestrictionsChecked();
+		$this->assertSame([], iterator_to_array($this->mapper->findBy(['sourceUser' => self::SOURCE_USER])));
 	}
 
 	public function testTransferForbiddenDoesNotLog(): void {
@@ -147,6 +210,10 @@ final class TransferOwnershipControllerTest extends TestCase {
 
 	public function testAcceptLogsAcceptance(): void {
 		$transfer = $this->insertTransfer();
+		$this->setUpUsersAndFolder($this->createUser(self::SOURCE_USER));
+		$this->jobList->expects($this->once())
+			->method('add')
+			->with(TransferOwnershipJob::class, ['id' => $transfer->id]);
 
 		$this->expectAuditEvent(
 			'files.ownership_transfer.accepted',
@@ -156,6 +223,32 @@ final class TransferOwnershipControllerTest extends TestCase {
 
 		$response = $this->controller->accept($this->createUser(self::TARGET_USER), $transfer->id);
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+		$this->assertSharingRestrictionsChecked();
+	}
+
+	public function testAcceptRestrictedBySharingSettings(): void {
+		$transfer = $this->insertTransfer();
+		$this->setUpUsersAndFolder($this->createUser(self::SOURCE_USER));
+		$this->isInteractionRestricted = true;
+
+		$this->jobList->expects($this->never())->method('add');
+		$this->eventDispatcher->expects($this->never())->method('dispatchTyped');
+
+		$response = $this->controller->accept($this->createUser(self::TARGET_USER), $transfer->id);
+		$this->assertSame(Http::STATUS_FORBIDDEN, $response->getStatus());
+		$this->assertSharingRestrictionsChecked();
+		// The request stays, so it can still be rejected
+		$this->assertSame(self::SOURCE_USER, $this->mapper->getById($transfer->id)->sourceUser);
+	}
+
+	public function testAcceptFromDeletedUser(): void {
+		$transfer = $this->insertTransfer();
+		$this->userManager->method('get')->with(self::SOURCE_USER)->willReturn(null);
+
+		$this->jobList->expects($this->never())->method('add');
+
+		$response = $this->controller->accept($this->createUser(self::TARGET_USER), $transfer->id);
+		$this->assertSame(Http::STATUS_FORBIDDEN, $response->getStatus());
 	}
 
 	public function testAcceptByOtherUserDoesNotLog(): void {
